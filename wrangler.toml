@@ -1,0 +1,17 @@
+name = "mom-med-reminder"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+# JST 07:30, 08:00-08:30, 09:00 & 01:00, 20:00-00:30 の30分間隔実行
+[triggers]
+crons = [
+  "30 22 * * *",
+  "0,30 23 * * *",
+  "0 0,16 * * *",
+  "0,30 11-15 * * *"
+]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "mom-med-db"
+database_id = "f39d1334-4dbc-42af-98a5-6b7cf103a7a9"
