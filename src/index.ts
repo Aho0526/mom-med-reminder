@@ -2,7 +2,6 @@ export interface Env {
   DB: D1Database;
   LINE_CHANNEL_ACCESS_TOKEN: string;
   LINE_CHANNEL_SECRET: string;
-  TARGET_USER_ID?: string;
 }
 
 export interface MedicationLog {
@@ -12,6 +11,11 @@ export interface MedicationLog {
   taken_at: string | null;
 }
 
+interface UserRow {
+  user_id: string;
+  is_active: number;
+}
+
 interface UserStateRow {
   target_date: string;
   action_stack: string;
@@ -19,7 +23,7 @@ interface UserStateRow {
 }
 
 export type Slot = "morning" | "evening";
-export type ActionType = "taken" | "drinking_party" | "undo";
+export type ActionType = "taken" | "drinking_party" | "undo" | "unregister" | "reregister";
 export type ActionItem = "taken_morning" | "taken_evening" | "drinking_party";
 
 export interface ScheduledWindow {
@@ -54,6 +58,9 @@ export const MESSAGES = {
   UNDO_DRINKING_PARTY: "飲み会の取り消しok。20:00~22:30の間に送信されるよ。",
   UNDO_COOLDOWN: "直前の操作はすでに取り消し済みです。",
   UNDO_NOTHING: "取り消せる操作がありません。",
+  UNREGISTERED: "配信を停止しました。再開したいときは「再登録」と送ってください。",
+  REREGISTERED: "配信を再開しました。朝は7時30分から、夜は20時からお知らせします。",
+  CURRENTLY_UNREGISTERED: "現在配信が停止中です。再開したいときは「再登録」と送ってください。",
 } as const;
 
 const UNDO_COOLDOWN_MS = 3000;
@@ -92,12 +99,16 @@ export default {
 
       console.log(`[LINE Webhook] type=${event.type} userId=${userId}`);
 
-      if (env.TARGET_USER_ID && userId !== env.TARGET_USER_ID) {
+      if (event.type === "follow") {
+        await setUserActive(env.DB, userId, true, new Date());
+        if (event.replyToken) {
+          await replyMessage(event.replyToken, MESSAGES.FOLLOW, env.LINE_CHANNEL_ACCESS_TOKEN);
+        }
         continue;
       }
 
-      if (event.type === "follow" && event.replyToken) {
-        await replyMessage(event.replyToken, MESSAGES.FOLLOW, env.LINE_CHANNEL_ACCESS_TOKEN);
+      if (event.type === "unfollow") {
+        await setUserActive(env.DB, userId, false, new Date());
         continue;
       }
 
@@ -116,64 +127,94 @@ export default {
   },
 };
 
+export async function setUserActive(
+  db: D1Database,
+  userId: string,
+  isActive: boolean,
+  now: Date = new Date()
+): Promise<void> {
+  const nowJST = getNowISOJST(now);
+  const activeFlag = isActive ? 1 : 0;
+
+  await db
+    .prepare(
+      `INSERT INTO users (user_id, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(user_id)
+       DO UPDATE SET is_active = excluded.is_active, updated_at = excluded.updated_at`
+    )
+    .bind(userId, activeFlag, nowJST, nowJST)
+    .run();
+}
+
 export async function runScheduledReminder(
   env: Env,
   scheduledTimeMs: number,
   pushFn: (to: string, text: string, token: string) => Promise<boolean> = pushMessage
-): Promise<boolean> {
-  if (!env.TARGET_USER_ID) {
-    console.error("TARGET_USER_ID is not set. Skipping scheduled push.");
-    return false;
-  }
-
+): Promise<number> {
   const scheduledDate = new Date(scheduledTimeMs);
   const window = resolveScheduledWindow(scheduledDate);
   if (!window) {
-    return false;
+    return 0;
   }
 
-  const userId = env.TARGET_USER_ID;
+  const activeUsersResult = await env.DB.prepare(
+    "SELECT user_id FROM users WHERE is_active = 1"
+  ).all<{ user_id: string }>();
+  const activeUsers = activeUsersResult.results ?? [];
+
+  if (activeUsers.length === 0) {
+    return 0;
+  }
+
   const targetDate = getBusinessDateJST(scheduledDate);
   const nowJST = getNowISOJST(scheduledDate);
-
-  const record = await env.DB.prepare(
-    "SELECT status, is_drinking_party, reminded_count FROM medication_logs WHERE user_id = ? AND target_date = ? AND slot = ?"
-  )
-    .bind(userId, targetDate, window.slot)
-    .first<MedicationLog>();
-
-  if (record?.status === "taken") {
-    return false;
-  }
-
-  if (window.slot === "evening") {
-    const isParty = (record?.is_drinking_party ?? 0) === 1;
-    if (window.mode === "normal" && isParty) {
-      return false;
-    }
-    if (window.mode === "drinking_party" && !isParty) {
-      return false;
-    }
-  }
-
   const text = window.isLast ? MESSAGES.REMIND_LAST : MESSAGES.REMIND_NORMAL;
-  const pushed = await pushFn(userId, text, env.LINE_CHANNEL_ACCESS_TOKEN);
-  if (!pushed) {
-    return false;
+  let sentCount = 0;
+
+  for (const user of activeUsers) {
+    const userId = user.user_id;
+
+    const record = await env.DB.prepare(
+      "SELECT status, is_drinking_party, reminded_count FROM medication_logs WHERE user_id = ? AND target_date = ? AND slot = ?"
+    )
+      .bind(userId, targetDate, window.slot)
+      .first<MedicationLog>();
+
+    if (record?.status === "taken") {
+      continue;
+    }
+
+    if (window.slot === "evening") {
+      const isParty = (record?.is_drinking_party ?? 0) === 1;
+      if (window.mode === "normal" && isParty) {
+        continue;
+      }
+      if (window.mode === "drinking_party" && !isParty) {
+        continue;
+      }
+    }
+
+    const pushed = await pushFn(userId, text, env.LINE_CHANNEL_ACCESS_TOKEN);
+    if (!pushed) {
+      continue;
+    }
+
+    const nextCount = (record?.reminded_count ?? 0) + 1;
+
+    await env.DB.prepare(
+      `INSERT INTO medication_logs (user_id, target_date, slot, status, is_drinking_party, reminded_count, updated_at)
+       VALUES (?, ?, ?, 'pending', 0, 1, ?)
+       ON CONFLICT(user_id, target_date, slot)
+       DO UPDATE SET reminded_count = ?, updated_at = ?`
+    )
+      .bind(userId, targetDate, window.slot, nowJST, nextCount, nowJST)
+      .run();
+
+    sentCount += 1;
   }
 
-  const nextCount = (record?.reminded_count ?? 0) + 1;
-
-  await env.DB.prepare(
-    `INSERT INTO medication_logs (user_id, target_date, slot, status, is_drinking_party, reminded_count, updated_at)
-     VALUES (?, ?, ?, 'pending', 0, 1, ?)
-     ON CONFLICT(user_id, target_date, slot)
-     DO UPDATE SET reminded_count = ?, updated_at = ?`
-  )
-    .bind(userId, targetDate, window.slot, nowJST, nextCount, nowJST)
-    .run();
-
-  return true;
+  return sentCount;
 }
 
 export async function processUserAction(
@@ -182,6 +223,30 @@ export async function processUserAction(
   action: ActionType,
   now: Date = new Date()
 ): Promise<string> {
+  if (action === "unregister") {
+    await setUserActive(db, userId, false, now);
+    return MESSAGES.UNREGISTERED;
+  }
+
+  if (action === "reregister") {
+    await setUserActive(db, userId, true, now);
+    return MESSAGES.REREGISTERED;
+  }
+
+  const user = await db
+    .prepare("SELECT user_id, is_active FROM users WHERE user_id = ?")
+    .bind(userId)
+    .first<UserRow>();
+
+  if (user && user.is_active === 0) {
+    return MESSAGES.CURRENTLY_UNREGISTERED;
+  }
+
+  // Webhook設定前に友だち追加済みのユーザーでも初回操作時に配信対象へ登録する
+  if (!user) {
+    await setUserActive(db, userId, true, now);
+  }
+
   const targetDate = getBusinessDateJST(now);
   const nowJST = getNowISOJST(now);
   const currentSlot = getCurrentSlotJST(now);
@@ -344,6 +409,8 @@ export function extractAction(event: LineWebhookEvent): ActionType | null {
     if (act === "taken") return "taken";
     if (act === "drinking_party") return "drinking_party";
     if (act === "undo" || act === "not_taken") return "undo";
+    if (act === "unregister") return "unregister";
+    if (act === "reregister") return "reregister";
   }
 
   if (event.type === "message" && event.message?.type === "text" && typeof event.message.text === "string") {
@@ -353,6 +420,8 @@ export function extractAction(event: LineWebhookEvent): ActionType | null {
     if (text === "取り消し" || text === "取消" || text === "飲んでない" || text === "まだ飲んでない") {
       return "undo";
     }
+    if (text === "登録解除") return "unregister";
+    if (text === "再登録") return "reregister";
   }
 
   return null;

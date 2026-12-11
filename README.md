@@ -2,6 +2,15 @@
 
 LINE Messaging API と Cloudflare Workers および Cloudflare D1 を使用した、朝・夜の服薬リマインドおよび記録システムです。外部フレームワークに依存せず、Cloudflare Workers 標準の Web API と TypeScript のみで構成しています。
 
+## 配信対象ユーザー管理
+
+公式アカウントを友だち追加したユーザーを自動的に D1 の `users` テーブルへ登録し、リマインドを配信します。事前のユーザー ID 設定は不要です。
+
+- 友だち追加: 自動で配信対象として登録します。
+- `登録解除` とトーク欄で手打ち送信: メッセージ配信を停止します。
+- `再登録` とトーク欄で手打ち送信: メッセージ配信を再開します。
+- ブロック・削除時: 自動で配信対象から除外します。
+
 ## 通知スケジュール仕様
 
 すべての時間帯で 30 分おきに通知を送信し、各時間帯の最終枠では最終確認用のメッセージを送ります。
@@ -14,7 +23,7 @@ LINE Messaging API と Cloudflare Workers および Cloudflare D1 を使用し�
 
 ## リッチメニューのアクション仕様
 
-リッチメニューは以下の 3 ボタンでテキストを送信する構成を想定しています。
+リッチメニューは以下の 3 ボタンでテキストを送信する構成とします。
 
 1. `飲んだ` : 現在の時間帯に応じて朝または夜の服薬を記録し、当日のそれ以降の通知を停止します。
 2. `今日は飲み会` : 当日の夜枠を飲み会モードに切り替え、通知時間帯を `23:00` - `01:00` に変更します。
@@ -34,9 +43,11 @@ npm run db:init:remote
 
 ### 2. シークレット登録
 
+`XXXX` をそれぞれ取得した値に置き換えて実行します。
+
 ```bash
-npx wrangler secret put LINE_CHANNEL_ACCESS_TOKEN
-npx wrangler secret put LINE_CHANNEL_SECRET
+printf '%s' 'XXXX' | npx wrangler secret put LINE_CHANNEL_ACCESS_TOKEN
+printf '%s' 'XXXX' | npx wrangler secret put LINE_CHANNEL_SECRET
 ```
 
 ### 3. LINE Developers / 公式アカウント設定
@@ -44,15 +55,3 @@ npx wrangler secret put LINE_CHANNEL_SECRET
 1. LINE Developers コンソールの Webhook URL にデプロイ済み Workers URL を設定し、Webhook の利用を有効にします。
 2. LINE Official Account Manager の応答設定で「あいさつメッセージ」と「応答メッセージ」をオフ、「Webhook」をオンにします。
 3. リッチメニューにテキストアクションとして `飲んだ`、`今日は飲み会`、`取り消し` の 3 ボタンを設定します。
-
-### 4. 対象ユーザー ID の登録
-
-```bash
-npx wrangler tail
-```
-
-上記を実行した状態で対象ユーザーに公式アカウントを友だち追加してもらい、ログに出力された `userId` を確認して以下で登録します。
-
-```bash
-npx wrangler secret put TARGET_USER_ID
-```

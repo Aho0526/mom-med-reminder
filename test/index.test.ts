@@ -10,6 +10,7 @@ import {
   processUserAction,
   resolveScheduledWindow,
   runScheduledReminder,
+  setUserActive,
   verifySignature,
   type Env,
 } from "../src/index.ts";
@@ -28,6 +29,11 @@ function createTestD1(): { db: D1Database; raw: DatabaseSync } {
         const prepared = sqlite.prepare(query);
         const row = prepared.get(...(params as never[])) as T | undefined;
         return row ?? null;
+      },
+      async all<T = Record<string, unknown>>() {
+        const prepared = sqlite.prepare(query);
+        const rows = prepared.all(...(params as never[])) as T[];
+        return { results: rows, success: true };
       },
       async run() {
         const prepared = sqlite.prepare(query);
@@ -91,24 +97,66 @@ describe("mom-med-reminder 業務ロジック検証", () => {
     assert.equal(getCurrentSlotJST(jst("2026-12-12T03:59:59")), "evening");
   });
 
+  it("友だち追加したユーザーへ配信され、「登録解除」で停止し、「再登録」で再開する", async () => {
+    const { db } = createTestD1();
+    const sent: Array<{ to: string; text: string }> = [];
+    const env: Env = {
+      DB: db,
+      LINE_CHANNEL_ACCESS_TOKEN: "token",
+      LINE_CHANNEL_SECRET: "secret",
+    };
+    const push = async (to: string, text: string) => {
+      sent.push({ to, text });
+      return true;
+    };
+
+    // 登録前は送信されない
+    assert.equal(await runScheduledReminder(env, jst("2026-12-11T07:30:00").getTime(), push), 0);
+
+    // 友だち追加で自動登録
+    await setUserActive(db, "U_MOM", true, jst("2026-12-11T07:00:00"));
+    assert.equal(await runScheduledReminder(env, jst("2026-12-11T07:30:00").getTime(), push), 1);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].to, "U_MOM");
+
+    // 登録解除で配信停止
+    assert.equal(
+      await processUserAction(db, "U_MOM", "unregister", jst("2026-12-11T07:40:00")),
+      MESSAGES.UNREGISTERED
+    );
+    assert.equal(await runScheduledReminder(env, jst("2026-12-11T08:00:00").getTime(), push), 0);
+    assert.equal(
+      await processUserAction(db, "U_MOM", "taken", jst("2026-12-11T08:05:00")),
+      MESSAGES.CURRENTLY_UNREGISTERED
+    );
+
+    // 再登録で配信再開
+    assert.equal(
+      await processUserAction(db, "U_MOM", "reregister", jst("2026-12-11T08:10:00")),
+      MESSAGES.REREGISTERED
+    );
+    assert.equal(await runScheduledReminder(env, jst("2026-12-11T08:30:00").getTime(), push), 1);
+    assert.equal(sent.length, 2);
+  });
+
   it("朝スケジュール07:30-09:00の通知、最終枠メッセージ、服薬後の停止が動作する", async () => {
     const { db } = createTestD1();
+    await setUserActive(db, "U_MOM", true, jst("2026-12-11T07:00:00"));
     const sent: string[] = [];
     const env: Env = {
       DB: db,
       LINE_CHANNEL_ACCESS_TOKEN: "token",
       LINE_CHANNEL_SECRET: "secret",
-      TARGET_USER_ID: "U_MOM",
     };
     const push = async (_to: string, text: string) => {
       sent.push(text);
       return true;
     };
 
-    assert.equal(await runScheduledReminder(env, jst("2026-12-11T07:30:00").getTime(), push), true);
-    assert.equal(await runScheduledReminder(env, jst("2026-12-11T08:00:00").getTime(), push), true);
-    assert.equal(await runScheduledReminder(env, jst("2026-12-11T08:30:00").getTime(), push), true);
-    assert.equal(await runScheduledReminder(env, jst("2026-12-11T09:00:00").getTime(), push), true);
+    assert.equal(await runScheduledReminder(env, jst("2026-12-11T07:30:00").getTime(), push), 1);
+    assert.equal(await runScheduledReminder(env, jst("2026-12-11T08:00:00").getTime(), push), 1);
+    assert.equal(await runScheduledReminder(env, jst("2026-12-11T08:30:00").getTime(), push), 1);
+    assert.equal(await runScheduledReminder(env, jst("2026-12-11T09:00:00").getTime(), push), 1);
     assert.deepEqual(sent, [
       MESSAGES.REMIND_NORMAL,
       MESSAGES.REMIND_NORMAL,
@@ -120,6 +168,7 @@ describe("mom-med-reminder 業務ロジック検証", () => {
     assert.equal(reply, MESSAGES.TAKEN_DONE);
 
     const { db: db2 } = createTestD1();
+    await setUserActive(db2, "U_MOM", true, jst("2026-12-11T07:00:00"));
     const sent2: string[] = [];
     const env2: Env = { ...env, DB: db2 };
     await processUserAction(db2, "U_MOM", "taken", jst("2026-12-11T07:45:00"));
@@ -128,19 +177,19 @@ describe("mom-med-reminder 業務ロジック検証", () => {
         sent2.push(text);
         return true;
       }),
-      false
+      0
     );
     assert.equal(sent2.length, 0);
   });
 
   it("通常夜は20:00-22:30で発火し、23:00-01:00は発火しない", async () => {
     const { db } = createTestD1();
+    await setUserActive(db, "U_MOM", true, jst("2026-12-11T07:00:00"));
     const sent: string[] = [];
     const env: Env = {
       DB: db,
       LINE_CHANNEL_ACCESS_TOKEN: "token",
       LINE_CHANNEL_SECRET: "secret",
-      TARGET_USER_ID: "U_MOM",
     };
     const push = async (_to: string, text: string) => {
       sent.push(text);
@@ -172,21 +221,20 @@ describe("mom-med-reminder 業務ロジック検証", () => {
     ]);
   });
 
-  it("飲み会設定時は20:00-22:30がスキップされ、23:00-01:00で通知される（途中切り替えも含む）", async () => {
+  it("飲み会設定時は20:00-22:30がスキップされ、23:00-01:00で通知される", async () => {
     const { db } = createTestD1();
+    await setUserActive(db, "U_MOM", true, jst("2026-12-11T07:00:00"));
     const sent: string[] = [];
     const env: Env = {
       DB: db,
       LINE_CHANNEL_ACCESS_TOKEN: "token",
       LINE_CHANNEL_SECRET: "secret",
-      TARGET_USER_ID: "U_MOM",
     };
     const push = async (_to: string, text: string) => {
       sent.push(text);
       return true;
     };
 
-    // 20:00 は通常送信、20:15 に飲み会宣言で 20:30-22:30 停止、23:00-01:00 再開
     await runScheduledReminder(env, jst("2026-12-11T20:00:00").getTime(), push);
     const reply = await processUserAction(db, "U_MOM", "drinking_party", jst("2026-12-11T20:15:00"));
     assert.equal(reply, MESSAGES.DRINKING_PARTY_SET);
@@ -216,6 +264,7 @@ describe("mom-med-reminder 業務ロジック検証", () => {
 
   it("朝「飲んだ」後に昼「今日は飲み会」を押し「取り消し」すると飲み会のみ消えて朝記録は残る", async () => {
     const { db, raw } = createTestD1();
+    await setUserActive(db, "U_MOM", true, jst("2026-12-11T07:00:00"));
 
     assert.equal(await processUserAction(db, "U_MOM", "taken", jst("2026-12-11T08:10:00")), MESSAGES.TAKEN_DONE);
     assert.equal(
@@ -238,13 +287,13 @@ describe("mom-med-reminder 業務ロジック検証", () => {
     assert.equal(evening.is_drinking_party, 0);
   });
 
-  it("飲み会→夜「飲んだ」→「取り消し」で夜記録のみ消え、3秒後にもう一度押すと飲み会も解除される", async () => {
+  it("飲み会から夜「飲んだ」と「取り消し」を行うと夜記録のみ消え、3秒後にもう一度押すと飲み会も解除される", async () => {
     const { db, raw } = createTestD1();
+    await setUserActive(db, "U_MOM", true, jst("2026-12-11T07:00:00"));
 
     await processUserAction(db, "U_MOM", "drinking_party", jst("2026-12-11T18:00:00"));
     await processUserAction(db, "U_MOM", "taken", jst("2026-12-11T23:10:00"));
 
-    // 1回目の取り消しは夜の服薬記録だけを取り消し、飲み会フラグは残る
     assert.equal(await processUserAction(db, "U_MOM", "undo", jst("2026-12-11T23:10:01")), MESSAGES.UNDO_TAKEN);
     let evening = raw
       .prepare("SELECT status, is_drinking_party, taken_at FROM medication_logs WHERE user_id = ? AND target_date = ? AND slot = 'evening'")
@@ -253,14 +302,12 @@ describe("mom-med-reminder 業務ロジック検証", () => {
     assert.equal(evening.taken_at, null);
     assert.equal(evening.is_drinking_party, 1);
 
-    // 3秒以内の連続取り消しはブロックされる
     assert.equal(await processUserAction(db, "U_MOM", "undo", jst("2026-12-11T23:10:02")), MESSAGES.UNDO_COOLDOWN);
     evening = raw
       .prepare("SELECT is_drinking_party FROM medication_logs WHERE user_id = ? AND target_date = ? AND slot = 'evening'")
       .get("U_MOM", "2026-12-11") as { is_drinking_party: number };
     assert.equal(evening.is_drinking_party, 1);
 
-    // 3秒経過後の取り消しで飲み会設定も解除される
     assert.equal(
       await processUserAction(db, "U_MOM", "undo", jst("2026-12-11T23:10:05")),
       MESSAGES.UNDO_DRINKING_PARTY
@@ -273,22 +320,20 @@ describe("mom-med-reminder 業務ロジック検証", () => {
 
   it("16:00以降に取り消しを押しても朝の服薬記録は消えず、連打重複登録も防がれる", async () => {
     const { db, raw } = createTestD1();
+    await setUserActive(db, "U_MOM", true, jst("2026-12-11T07:00:00"));
 
     assert.equal(await processUserAction(db, "U_MOM", "taken", jst("2026-12-11T08:00:00")), MESSAGES.TAKEN_DONE);
-    // 朝の重複タップ
     assert.equal(
       await processUserAction(db, "U_MOM", "taken", jst("2026-12-11T08:00:01")),
       MESSAGES.ALREADY_RECORDED
     );
 
-    // 16:00以降に押された取り消しは朝記録を保護して「取り消せる操作がありません」になる
     assert.equal(await processUserAction(db, "U_MOM", "undo", jst("2026-12-11T16:05:00")), MESSAGES.UNDO_NOTHING);
     const morning = raw
       .prepare("SELECT status FROM medication_logs WHERE user_id = ? AND target_date = ? AND slot = 'morning'")
       .get("U_MOM", "2026-12-11") as { status: string };
     assert.equal(morning.status, "taken");
 
-    // 夜に服薬済みの状態で「今日は飲み会」を押しても記録済み扱いになる
     assert.equal(await processUserAction(db, "U_MOM", "taken", jst("2026-12-11T19:00:00")), MESSAGES.TAKEN_DONE);
     assert.equal(
       await processUserAction(db, "U_MOM", "drinking_party", jst("2026-12-11T19:05:00")),
@@ -300,6 +345,8 @@ describe("mom-med-reminder 業務ロジック検証", () => {
     assert.equal(extractAction({ type: "message", message: { type: "text", text: "飲んだ" } }), "taken");
     assert.equal(extractAction({ type: "message", message: { type: "text", text: "今日は飲み会" } }), "drinking_party");
     assert.equal(extractAction({ type: "message", message: { type: "text", text: "取り消し" } }), "undo");
+    assert.equal(extractAction({ type: "message", message: { type: "text", text: "登録解除" } }), "unregister");
+    assert.equal(extractAction({ type: "message", message: { type: "text", text: "再登録" } }), "reregister");
 
     assert.deepEqual(resolveScheduledWindow(jst("2026-12-11T07:30:00")), {
       slot: "morning",
