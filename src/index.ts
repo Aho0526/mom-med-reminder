@@ -51,7 +51,7 @@ export const MESSAGES = {
   FOLLOW: "お薬リマインダーを登録しました。朝は7時30分から、夜は20時からお知らせします。",
   REMIND_NORMAL: "薬飲んだ？",
   REMIND_LAST: "最後の確認！飲んだ？",
-  TAKEN_DONE: "記録した。間違えて押したのなら「取り消し」を押してね。",
+  TAKEN_DONE: "記録した。",
   ALREADY_RECORDED: "すでに記録済みです。",
   DRINKING_PARTY_SET: "把握。お知らせは23:00~25:00の間に送信されるよ。",
   UNDO_TAKEN: "記録を取り消しました。",
@@ -62,6 +62,8 @@ export const MESSAGES = {
   REREGISTERED: "配信を再開しました。朝は7時30分から、夜は20時からお知らせします。",
   CURRENTLY_UNREGISTERED: "現在配信が停止中です。再開したいときは「再登録」と送ってください。",
 } as const;
+
+export const STREAK_START_DATE = "2026-12-12";
 
 const UNDO_COOLDOWN_MS = 3000;
 const JST_OFFSET_MS = 9 * 60 * 60 * 1000;
@@ -292,6 +294,13 @@ export async function processUserAction(
         .bind(userId, targetDate, JSON.stringify(nextStack), nowJST),
     ]);
 
+    if (currentSlot === "evening") {
+      const streak = await calculateStreakDays(db, userId, targetDate);
+      if (streak > 0) {
+        return `${MESSAGES.TAKEN_DONE}\n連続記録 ${streak} 日目`;
+      }
+    }
+
     return MESSAGES.TAKEN_DONE;
   }
 
@@ -425,6 +434,54 @@ export function extractAction(event: LineWebhookEvent): ActionType | null {
   }
 
   return null;
+}
+
+export async function calculateStreakDays(
+  db: D1Database,
+  userId: string,
+  targetDate: string,
+  startDate: string = STREAK_START_DATE
+): Promise<number> {
+  if (targetDate < startDate) {
+    return 0;
+  }
+
+  const res = await db
+    .prepare(
+      `SELECT target_date
+       FROM medication_logs
+       WHERE user_id = ?
+         AND status = 'taken'
+         AND slot IN ('morning', 'evening')
+         AND target_date >= ?
+         AND target_date <= ?
+       GROUP BY target_date
+       HAVING COUNT(DISTINCT slot) = 2
+       ORDER BY target_date DESC`
+    )
+    .bind(userId, startDate, targetDate)
+    .all<{ target_date: string }>();
+
+  const completedDates = (res.results ?? []).map((row) => row.target_date);
+  let streak = 0;
+  let expectedDate = targetDate;
+
+  for (const date of completedDates) {
+    if (date !== expectedDate) {
+      break;
+    }
+    streak += 1;
+    expectedDate = getPreviousDateString(expectedDate);
+  }
+
+  return streak;
+}
+
+function getPreviousDateString(dateStr: string): string {
+  const [year, month, day] = dateStr.split("-").map(Number);
+  const utc = new Date(Date.UTC(year, month - 1, day));
+  utc.setUTCDate(utc.getUTCDate() - 1);
+  return utc.toISOString().slice(0, 10);
 }
 
 export function getBusinessDateJST(now: Date = new Date()): string {

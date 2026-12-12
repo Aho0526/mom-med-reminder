@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import {
   MESSAGES,
+  calculateStreakDays,
   extractAction,
   getBusinessDateJST,
   getCurrentSlotJST,
@@ -338,6 +339,47 @@ describe("mom-med-reminder 業務ロジック検証", () => {
     assert.equal(
       await processUserAction(db, "U_MOM", "drinking_party", jst("2026-12-11T19:05:00")),
       MESSAGES.ALREADY_RECORDED
+    );
+  });
+
+  it("2026-12-12以降の朝夜両方を服薬した連続日数が夜の返信に改行付きで表示される", async () => {
+    const { db } = createTestD1();
+    await setUserActive(db, "U_MOM", true, jst("2026-12-11T07:00:00"));
+
+    // 開始日より前 2026-12-11 の記録はカウントに含めない
+    await processUserAction(db, "U_MOM", "taken", jst("2026-12-11T08:00:00"));
+    assert.equal(await processUserAction(db, "U_MOM", "taken", jst("2026-12-11T20:00:00")), "記録した。");
+
+    // 1日目 2026-12-12
+    assert.equal(await processUserAction(db, "U_MOM", "taken", jst("2026-12-12T08:00:00")), "記録した。");
+    assert.equal(
+      await processUserAction(db, "U_MOM", "taken", jst("2026-12-12T20:00:00")),
+      "記録した。\n連続記録 1 日目"
+    );
+
+    // 2日目 2026-12-13
+    assert.equal(await processUserAction(db, "U_MOM", "taken", jst("2026-12-13T08:00:00")), "記録した。");
+    assert.equal(
+      await processUserAction(db, "U_MOM", "taken", jst("2026-12-13T20:30:00")),
+      "記録した。\n連続記録 2 日目"
+    );
+
+    // 取り消し後に再度夜「飲んだ」を押しても正確に2日目のまま維持される
+    assert.equal(await processUserAction(db, "U_MOM", "undo", jst("2026-12-13T20:31:00")), MESSAGES.UNDO_TAKEN);
+    assert.equal(await calculateStreakDays(db, "U_MOM", "2026-12-13"), 0);
+    assert.equal(
+      await processUserAction(db, "U_MOM", "taken", jst("2026-12-13T20:35:00")),
+      "記録した。\n連続記録 2 日目"
+    );
+
+    // 3日目 2026-12-14 は朝を飲み忘れて夜のみ服薬 -> 連続記録は表示されず「記録した。」のみ
+    assert.equal(await processUserAction(db, "U_MOM", "taken", jst("2026-12-14T20:00:00")), "記録した。");
+
+    // 4日目 2026-12-15 に朝夜両方飲むと1日目から再スタート
+    await processUserAction(db, "U_MOM", "taken", jst("2026-12-15T08:00:00"));
+    assert.equal(
+      await processUserAction(db, "U_MOM", "taken", jst("2026-12-15T20:00:00")),
+      "記録した。\n連続記録 1 日目"
     );
   });
 
